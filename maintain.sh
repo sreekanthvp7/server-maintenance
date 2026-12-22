@@ -4,11 +4,13 @@
 #
 # What it does (every step is safe to run again and again):
 #   1. Turns off the "New release ... available" upgrade prompt (Prompt=never).
-#   2. Installs all package updates (apt), keeping your existing config files.
-#   3. If Secure Boot is disabled, turns off fwupd's Secure Boot list updates
+#   2. Moves stray apt backup files out of sources.list.d (stops the "N: Ignoring file" notice).
+#   3. Attaches Ubuntu Pro (extra ESM security updates) if it is not attached yet and a
+#      token file is available. The token is never written to the log or the command line.
+#   4. Installs all package updates (apt), keeping your existing config files.
+#   5. If Secure Boot is disabled, turns off fwupd's Secure Boot list updates
 #      (KEK / db / dbx), which this BIOS rejects and which do nothing with Secure Boot off.
-#   4. Reports any real firmware updates (BIOS, SSD) - it never installs firmware itself.
-#   5. Moves stray apt backup files out of sources.list.d (stops the "N: Ignoring file" notice).
+#      Reports any real firmware updates (BIOS, SSD) - it never installs firmware itself.
 #   6. Tells you if a reboot is needed (and reboots only if you pass --reboot).
 #
 # Usage:
@@ -28,21 +30,26 @@ APT_BACKUP_DIR=/root/apt-sources-backup
 FWUPD_CONF_FILES=(/etc/fwupd/fwupd.conf /var/etc/fwupd/fwupd.conf)
 SECURE_BOOT_PLUGINS=(uefi_kek uefi_db uefi_dbx)
 SECURE_BOOT_VAR=/sys/firmware/efi/efivars/SecureBoot-8be4df61-93ca-11d2-aa0d-00e098032b8c
+PRO_TOKEN_FILE_DEFAULT=/etc/server-maintenance/pro-token
 
 CHECK_ONLY=0
 DO_REBOOT=0
 DO_AUTOREMOVE=1
+PRO_TOKEN_FILE=""
+PRO_CONFIG_TMP=""
 ORIG_ARGS=("$@")
 
 usage() {
-    sed -n '3,18p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '3,/^$/p' "$0" | sed 's/^# \{0,1\}//'
     cat <<'EOF'
-
 Options:
-  --check          Report only. Refreshes the package list but installs and changes nothing.
-  --reboot         Reboot (in 1 minute) at the end if an update needs it.
-  --no-autoremove  Do not remove packages that are no longer needed (old kernels etc.).
-  -h, --help       Show this help.
+  --check                Report only. Refreshes the package list but installs and changes nothing.
+  --reboot               Reboot (in 1 minute) at the end if an update needs it.
+  --no-autoremove        Do not remove packages that are no longer needed (old kernels etc.).
+  --pro-token-file FILE  Attach Ubuntu Pro with the token on the first line of FILE, if this
+                         machine is not attached yet. A missing FILE is skipped quietly.
+                         Without this option, /etc/server-maintenance/pro-token is used if it exists.
+  -h, --help             Show this help.
 
 Log file: /var/log/server-maintenance.log
 EOF
@@ -53,6 +60,15 @@ while [ $# -gt 0 ]; do
         --check) CHECK_ONLY=1 ;;
         --reboot) DO_REBOOT=1 ;;
         --no-autoremove) DO_AUTOREMOVE=0 ;;
+        --pro-token-file)
+            if [ $# -lt 2 ]; then
+                echo "--pro-token-file needs a file name." >&2
+                exit 64
+            fi
+            PRO_TOKEN_FILE="$2"
+            shift
+            ;;
+        --pro-token-file=*) PRO_TOKEN_FILE="${1#*=}" ;;
         -h | --help) usage; exit 0 ;;
         *) echo "Unknown option: $1 (try --help)" >&2; exit 64 ;;
     esac
@@ -77,11 +93,20 @@ if ! flock -n 9; then
     exit 75
 fi
 
-# Everything below also goes to the log file.
+# Everything below also goes to the log file (readable by root only).
+touch "$LOG_FILE"
+chmod 640 "$LOG_FILE"
 exec > >(tee -a "$LOG_FILE") 2>&1
 TEE_PID=$!
-# On exit, let tee finish writing before the shell prompt comes back.
-trap 'exec 1>&- 2>&-; wait "$TEE_PID" 2>/dev/null || true' EXIT
+
+on_exit() {
+    # Never leave a copy of the Ubuntu Pro token behind.
+    if [ -n "$PRO_CONFIG_TMP" ]; then rm -f -- "$PRO_CONFIG_TMP"; fi
+    # Let tee finish writing before the shell prompt comes back.
+    exec 1>&- 2>&-
+    wait "$TEE_PID" 2>/dev/null || true
+}
+trap on_exit EXIT
 
 # ---------------------------------------------------------------- helpers
 
@@ -158,6 +183,38 @@ fwupd_missing_plugins() {
     printf '%s\n' "${missing[@]+"${missing[@]}"}"
 }
 
+# Succeeds if this machine is attached to Ubuntu Pro.
+pro_is_attached() {
+    pro status --format json 2>/dev/null |
+        python3 -c 'import json, sys; sys.exit(0 if json.load(sys.stdin).get("attached") else 1)' 2>/dev/null
+}
+
+# Attaches Ubuntu Pro with the token on the first line of file $1.
+# The token goes to "pro attach" through a temporary root-only config file, never on the
+# command line (where other users could see it) and never into the log.
+pro_attach_with_token_file() {
+    local token_file=$1 token rc=0
+    token="$(head -n 1 -- "$token_file" | tr -d ' \t\r\n')"
+    if [ -z "$token" ]; then
+        warn "$token_file is empty."
+        return 1
+    fi
+    if ! [[ $token =~ ^[A-Za-z0-9_-]+$ ]]; then
+        warn "The token in $token_file has unexpected characters, so it was not used."
+        return 1
+    fi
+    if [ -n "$(find "$token_file" -maxdepth 0 -perm /044 2>/dev/null)" ]; then
+        warn "$token_file can be read by other users. Fix with: sudo chmod 600 $token_file"
+    fi
+    PRO_CONFIG_TMP="$(mktemp)" # mode 600, owned by root
+    printf 'token: %s\n' "$token" >"$PRO_CONFIG_TMP"
+    token=""
+    pro attach --attach-config "$PRO_CONFIG_TMP" </dev/null || rc=$?
+    rm -f -- "$PRO_CONFIG_TMP"
+    PRO_CONFIG_TMP=""
+    return "$rc"
+}
+
 # ---------------------------------------------------------------- start
 
 # shellcheck source=/dev/null
@@ -215,9 +272,38 @@ else
     done
 fi
 
-# ---------------------------------------------------------------- 3. package updates
+# ---------------------------------------------------------------- 3. Ubuntu Pro
 
-section "3. Package updates"
+section "3. Ubuntu Pro"
+token_file="$PRO_TOKEN_FILE"
+if [ -z "$token_file" ] && [ -f "$PRO_TOKEN_FILE_DEFAULT" ]; then
+    token_file="$PRO_TOKEN_FILE_DEFAULT"
+fi
+
+if ! command -v pro >/dev/null 2>&1; then
+    info "The Ubuntu Pro client is not installed; skipping."
+    summary "Ubuntu Pro: client not installed"
+elif pro_is_attached; then
+    info "Attached (extra ESM security updates are on)."
+    summary "Ubuntu Pro: attached"
+elif [ -z "$token_file" ] || [ ! -f "$token_file" ]; then
+    info "Not attached. To attach, run: sudo pro attach"
+    info "(or give this script a token file with --pro-token-file FILE)"
+    summary "Ubuntu Pro: not attached"
+elif [ "$CHECK_ONLY" -eq 1 ]; then
+    info "Not attached; would attach using the token in $token_file."
+    summary "Ubuntu Pro: WOULD ATTACH"
+elif pro_attach_with_token_file "$token_file"; then
+    info "Attached using the token in $token_file."
+    summary "Ubuntu Pro: attached now"
+else
+    warn "Attaching Ubuntu Pro failed (see above). Updates continue without ESM."
+    summary "Ubuntu Pro: ATTACH FAILED"
+fi
+
+# ---------------------------------------------------------------- 4. package updates
+
+section "4. Package updates"
 if ! apt_update; then
     warn "Could not refresh the package list. Check the network and the repositories above."
     summary "Packages: FAILED to refresh package list"
@@ -251,9 +337,9 @@ else
     fi
 fi
 
-# ---------------------------------------------------------------- 4. firmware
+# ---------------------------------------------------------------- 5. firmware
 
-section "4. Firmware (fwupd)"
+section "5. Firmware (fwupd)"
 sb_state="$(secure_boot_state)"
 info "Secure Boot: $sb_state"
 
@@ -309,9 +395,9 @@ else
     fi
 fi
 
-# ---------------------------------------------------------------- 5. reboot
+# ---------------------------------------------------------------- 6. reboot
 
-section "5. Reboot"
+section "6. Reboot"
 if [ -f /var/run/reboot-required ]; then
     if [ -f /var/run/reboot-required.pkgs ]; then
         info "Reboot required by: $(sort -u /var/run/reboot-required.pkgs | tr '\n' ' ')"
