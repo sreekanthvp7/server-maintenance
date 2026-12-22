@@ -1,4 +1,1 @@
-# Shell scripts must keep Unix line endings, even if edited on Windows.
 * text=auto eol=lf
-*.ps1 text eol=crlf
-*.txt text eol=crlf

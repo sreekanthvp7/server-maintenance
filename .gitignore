@@ -1,3 +1,3 @@
-# Kept only on your own computer, never uploaded.
-windows/hosts.txt
-windows/pro-token.txt
+# Never commit an Ubuntu Pro token, even by accident.
+pro-token*
+*.token
