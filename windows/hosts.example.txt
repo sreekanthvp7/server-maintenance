@@ -1,0 +1,6 @@
+# One server per line: user@address. Lines starting with # are ignored.
+# Copy this file to hosts.txt and put your own servers in it.
+# hosts.txt is ignored by git, so your server addresses are never uploaded.
+ubuntu@192.0.2.11
+ubuntu@192.0.2.12
+ubuntu@192.0.2.13
